@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python -X utf8 ./scripts/oil_agy_title.py hook",
+        "command": "python -X utf8 -c \"import pathlib,runpy,sys;p=pathlib.Path.home()/'.gemini/config/plugins/oil-agy-title/scripts/oil_agy_title.py';sys.path.insert(0,str(p.parent));sys.argv=[str(p),'hook'];runpy.run_path(str(p),run_name='__main__')\"",
         "timeout": 15
       }
     ]
