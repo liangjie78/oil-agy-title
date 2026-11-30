@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -123,13 +124,73 @@ def extract_user_request(raw: str) -> str:
     return cleaned.strip()
 
 
-def locate_transcript(conversation_id: str, explicit_path: str | None = None) -> Path | None:
+def app_data_dir() -> Path:
+    """定位 Antigravity 桌面端应用数据目录（默认 ~/.gemini/antigravity）。"""
+    override = os.environ.get("OIL_AGY_APP_DATA_DIR") or os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    gemini_dir = os.environ.get("ANTIGRAVITY_GEMINI_DIR")
+    if gemini_dir:
+        return Path(gemini_dir).expanduser() / "antigravity"
+    return Path.home() / ".gemini" / "antigravity"
+
+
+def _pbtxt_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+
+
+def _pbtxt_unescape(value: str) -> str:
+    return re.sub(r'\\(["\\])', r"\1", value)
+
+
+def parse_pbtxt_annotation(text: str) -> dict:
+    """解析 annotations/<id>.pbtxt 中的标题与保护字段。"""
+    title_match = re.search(r'(?:^|\s)title:"((?:\\.|[^"\\])*)"', text)
+    group_match = re.search(r'(?:^|\s)conversation_group_id:"((?:\\.|[^"\\])*)"', text)
+    archived = bool(re.search(r'(?:^|\s)archived:\s*true\b', text))
+    pinned = bool(re.search(r'(?:^|\s)pinned:\s*true\b', text))
+    starred = bool(re.search(r'(?:^|\s)starred:\s*true\b', text))
+    return {
+        "title": _pbtxt_unescape(title_match.group(1)) if title_match else "",
+        "archived": archived,
+        "pinned": pinned,
+        "starred": starred,
+        "conversationGroupId": _pbtxt_unescape(group_match.group(1)) if group_match else "",
+    }
+
+
+def replace_pbtxt_title(text: str, new_title: str) -> str:
+    """替换或写入 pbtxt 中的 title 字段，保留其余所有字段。"""
+    escaped = _pbtxt_escape(new_title)
+    pattern = re.compile(r'(^|\s)title:"(?:\\.|[^"\\])*"')
+    if pattern.search(text):
+        return pattern.sub(lambda m: f'{m.group(1)}title:"{escaped}"', text, count=1)
+    stripped = text.strip()
+    return f'title:"{escaped}"  {stripped}' if stripped else f'title:"{escaped}"'
+
+
+def _file_uri_to_path(uri: str) -> str:
+    """将 file:// URI 转为本地路径（兼容 Windows file:///C:/... 与 POSIX file:///...）。"""
+    if not isinstance(uri, str):
+        return ""
+    if not uri.startswith("file://"):
+        return uri
+    parsed = urllib.parse.urlsplit(uri)
+    path = urllib.parse.unquote(parsed.path or "")
+    if re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path
+
+
+def locate_transcript(conversation_id: str, explicit_path: str | None = None, data_root: Path | None = None) -> Path | None:
     if explicit_path:
         p = Path(explicit_path)
         if p.is_file():
             return p
     roots = []
-    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    if data_root is not None:
+        roots.append(Path(data_root))
+    app_data = os.environ.get("OIL_AGY_APP_DATA_DIR") or os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
     if app_data:
         roots.append(Path(app_data))
     gemini_dir = os.environ.get("ANTIGRAVITY_GEMINI_DIR")
@@ -258,7 +319,7 @@ def _local_http_opener() -> urllib.request.OpenerDirector:
 
 
 class AgyBackend:
-    """Antigravity ConversationService HTTP+JSON 后端。"""
+    """Antigravity 双通道后端：优先走 ConversationService HTTP+JSON（实时刷新），缺失环境变量时降级 pbtxt + 只读 SQLite。"""
     def __init__(
         self,
         address: str | None = None,
@@ -266,25 +327,84 @@ class AgyBackend:
         timeout: float = 15,
         transcript_hints: dict[str, str] | None = None,
         cwd_hints: dict[str, str] | None = None,
+        data_root: Path | None = None,
+        allow_pbtxt_fallback: bool = True,
     ):
-        self.address = address or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        self.csrf_token = csrf_token or os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        self.address = (address if address is not None else os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip() or None
+        self.csrf_token = (csrf_token if csrf_token is not None else os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip() or None
         self.timeout = timeout
         self.transcript_hints = dict(transcript_hints or {})
         self.cwd_hints = dict(cwd_hints or {})
+        self.app_dir = Path(data_root) if data_root is not None else app_data_dir()
+        self.allow_pbtxt_fallback = bool(allow_pbtxt_fallback)
+        self.last_read_backend = "none"
+        self.last_write_backend = "none"
         self._opener = _local_http_opener()
 
+    @property
+    def has_rpc(self) -> bool:
+        return bool(self.address and self.csrf_token)
+
     def __enter__(self):
-        if not self.address or not self.csrf_token:
+        if self.has_rpc:
+            self.address = validate_loopback_address(self.address)
+        elif not self.allow_pbtxt_fallback:
             raise BackendError(
-                "缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN；"
-                "请在 Antigravity 会话环境中运行"
+                "缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN，且已禁用 pbtxt 回退；"
+                "请在 Antigravity 会话环境中运行或启用 --allow-pbtxt-fallback"
             )
-        self.address = validate_loopback_address(self.address)
         return self
 
     def __exit__(self, *_):
         return None
+
+    def _pbtxt_path(self, thread_id: str) -> Path:
+        return self.app_dir / "annotations" / f"{thread_id}.pbtxt"
+
+    def _read_pbtxt(self, thread_id: str) -> dict:
+        anno_path = self._pbtxt_path(thread_id)
+        if not anno_path.is_file():
+            return {}
+        try:
+            return parse_pbtxt_annotation(anno_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return {}
+
+    def _read_db_meta(self, thread_id: str) -> dict:
+        db_path = self.app_dir / "conversation_summaries.db"
+        if not db_path.is_file():
+            return {}
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                row = conn.execute(
+                    "SELECT title, workspace_uris, project_id, parent_conversation_id, nesting_depth "
+                    "FROM conversation_summaries WHERE conversation_id = ?",
+                    (thread_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return {}
+        if not row:
+            return {}
+        workspaces: list[str] = []
+        raw_ws = row[1] or ""
+        if isinstance(raw_ws, str) and raw_ws.strip():
+            try:
+                parsed = json.loads(raw_ws)
+                if isinstance(parsed, list):
+                    workspaces = [_file_uri_to_path(x) for x in parsed if isinstance(x, str) and x.strip()]
+            except ValueError:
+                pass
+        return {
+            "db_title": row[0] or "",
+            "workspaces": [w for w in workspaces if w],
+            "project_id": row[2] or "",
+            "parent_id": row[3] or "",
+            "nesting_depth": int(row[4] or 0),
+        }
 
     def call(self, method: str, payload: dict) -> dict:
         if not self.csrf_token:
@@ -316,39 +436,111 @@ class AgyBackend:
         return self.call("GetConversation", {"conversationId": conversation_id})
 
     def read(self, thread_id: str) -> dict:
-        conv = self.get_conversation(thread_id)
-        meta = conv.get("metadata") or {}
-        ann = conv.get("annotations") or {}
-        state = conv.get("state") or {}
-        run_state = state.get("runState") or "RUN_STATE_IDLE"
-        t_path = locate_transcript(thread_id, self.transcript_hints.get(thread_id))
+        conv = None
+        if self.has_rpc:
+            try:
+                conv = self.get_conversation(thread_id)
+                self.last_read_backend = "conversation_service"
+            except BackendError:
+                if not self.allow_pbtxt_fallback:
+                    raise
+                conv = None
+
+        db_meta = self._read_db_meta(thread_id)
+        if conv is not None:
+            meta = conv.get("metadata") or {}
+            ann = conv.get("annotations") or {}
+            state = conv.get("state") or {}
+            run_state = state.get("runState") or "RUN_STATE_IDLE"
+            title = ann.get("title") or state.get("summary") or ""
+            custom_title = ann.get("title") or ""
+            summary = state.get("summary") or ""
+            project_id = meta.get("projectId") or db_meta.get("project_id") or ""
+            parent_id = meta.get("parentConversationId") or db_meta.get("parent_id") or ""
+            archived = bool(ann.get("archived"))
+            pinned = bool(ann.get("pinned"))
+            starred = bool(ann.get("starred"))
+            tags = list(ann.get("tags") or [])
+            group_id = ann.get("conversationGroupId") or ""
+            read_backend = "conversation_service"
+        else:
+            if not self.allow_pbtxt_fallback:
+                raise BackendError("缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN")
+            pbtxt = self._read_pbtxt(thread_id)
+            run_state = "RUN_STATE_IDLE"
+            custom_title = pbtxt.get("title") or ""
+            summary = db_meta.get("db_title") or ""
+            title = custom_title or summary
+            project_id = db_meta.get("project_id") or ""
+            parent_id = db_meta.get("parent_id") or ""
+            archived = bool(pbtxt.get("archived"))
+            pinned = bool(pbtxt.get("pinned"))
+            starred = bool(pbtxt.get("starred"))
+            tags = []
+            group_id = pbtxt.get("conversationGroupId") or ""
+            read_backend = "pbtxt_fallback"
+            self.last_read_backend = read_backend
+
+        t_path = locate_transcript(thread_id, self.transcript_hints.get(thread_id), data_root=self.app_dir)
         turns = parse_transcript_turns(t_path, run_state=run_state)
-        # 展示标题优先 annotations.title，未设置时回退 state.summary
-        title = ann.get("title") or state.get("summary") or ""
+        cwd = self.cwd_hints.get(thread_id) or (db_meta.get("workspaces") or [""])[0]
         return {
-            "id": conv.get("id") or thread_id,
+            "id": (conv.get("id") if conv else None) or thread_id,
             "name": title,
-            "custom_title": ann.get("title") or "",
-            "summary": state.get("summary") or "",
-            "cwd": self.cwd_hints.get(thread_id) or "",
-            "projectId": meta.get("projectId") or "",
-            "parentThreadId": meta.get("parentConversationId") or "",
-            "archived": bool(ann.get("archived")),
-            "pinned": bool(ann.get("pinned")),
-            "starred": bool(ann.get("starred")),
-            "tags": list(ann.get("tags") or []),
-            "conversationGroupId": ann.get("conversationGroupId") or "",
+            "custom_title": custom_title,
+            "summary": summary,
+            "cwd": cwd,
+            "projectId": project_id,
+            "parentThreadId": parent_id,
+            "is_subagent": bool(parent_id) or int(db_meta.get("nesting_depth") or 0) > 0,
+            "archived": archived,
+            "pinned": pinned,
+            "starred": starred,
+            "tags": tags,
+            "conversationGroupId": group_id,
             "status": {"type": "idle" if run_state == "RUN_STATE_IDLE" else "running"},
             "source": "antigravity",
             "ephemeral": False,
+            "read_backend": read_backend,
             "turns": turns,
         }
 
-    def rename(self, thread_id: str, title: str) -> dict:
-        return self.call(
-            "UpdateConversation",
-            {"conversationId": thread_id, "annotations": {"title": title}},
-        )
+    def rename(self, thread_id: str, title: str, *, allow_pbtxt_fallback: bool | None = None) -> dict:
+        fallback = self.allow_pbtxt_fallback if allow_pbtxt_fallback is None else bool(allow_pbtxt_fallback)
+        rpc_error = None
+        if self.has_rpc:
+            try:
+                updated = self.call(
+                    "UpdateConversation",
+                    {"conversationId": thread_id, "annotations": {"title": title}},
+                )
+                got = (updated.get("annotations") or {}).get("title")
+                if got is None or got == title:
+                    self.last_write_backend = "conversation_service"
+                    return updated
+                rpc_error = f"UpdateConversation 返回标题不一致：{got!r}"
+            except BackendError as exc:
+                rpc_error = str(exc)
+
+        if not fallback:
+            raise BackendError(rpc_error or "ConversationService 不可用且已禁用 pbtxt 回退")
+
+        anno_path = self._pbtxt_path(thread_id)
+        anno_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = anno_path.read_text(encoding="utf-8", errors="replace") if anno_path.is_file() else ""
+        updated_text = replace_pbtxt_title(existing, title)
+        fd, tmp_name = tempfile.mkstemp(prefix=".oil-agy-title-", dir=anno_path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(updated_text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_name, anno_path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        self.last_write_backend = "pbtxt_fallback"
+        return {"id": thread_id, "annotations": {"title": title}, "write_backend": "pbtxt_fallback"}
 
     def set_archived(self, thread_id: str, archived: bool = True) -> dict:
         return self.call(
@@ -357,6 +549,8 @@ class AgyBackend:
         )
 
     def delete_conversation(self, thread_id: str) -> bool:
+        if not self.has_rpc:
+            return False
         try:
             self.call("DeleteConversation", {"conversationId": thread_id})
             return True
@@ -406,8 +600,14 @@ class AgyBackend:
             tokens.add(page_token)
 
     def is_archived(self, thread_id: str, cwd: str | None = None) -> bool:
-        conv = self.get_conversation(thread_id)
-        return bool((conv.get("annotations") or {}).get("archived"))
+        if self.has_rpc:
+            try:
+                conv = self.get_conversation(thread_id)
+                return bool((conv.get("annotations") or {}).get("archived"))
+            except BackendError:
+                if not self.allow_pbtxt_fallback:
+                    raise
+        return bool(self._read_pbtxt(thread_id).get("archived"))
 
 
 SCHEMA = {
@@ -524,7 +724,7 @@ def _setup_isolated_workspace(temp: Path) -> None:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": "python -X utf8 ./.agents/deny_tool.py",
+                            "command": "python -X utf8 deny_tool.py",
                             "timeout": 5,
                         }
                     ],

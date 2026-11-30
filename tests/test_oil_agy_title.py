@@ -532,6 +532,115 @@ class OilAgyTitleTests(unittest.TestCase):
         self.assertEqual(res_prot["status"], "protected_or_archived")
         self.assertEqual(self.backend.archived_calls, [])
 
+    def test_pbtxt_parse_and_replace_preserves_other_fields(self):
+        raw = 'title:"Old \\"Title\\""  pinned:true  last_user_view_time:{seconds:1796051312  nanos:332000000}'
+        parsed = adapter.parse_pbtxt_annotation(raw)
+        self.assertEqual(parsed["title"], 'Old "Title"')
+        self.assertTrue(parsed["pinned"])
+        self.assertFalse(parsed["archived"])
+
+        updated = adapter.replace_pbtxt_title(raw, "🧩 oil-agy-title｜双通道适配")
+        self.assertIn("last_user_view_time:{seconds:1796051312  nanos:332000000}", updated)
+        self.assertIn("pinned:true", updated)
+        self.assertEqual(adapter.parse_pbtxt_annotation(updated)["title"], "🧩 oil-agy-title｜双通道适配")
+
+        # 空文件也能正常写入
+        created = adapter.replace_pbtxt_title("", "💬 新话题｜首次命名")
+        self.assertEqual(adapter.parse_pbtxt_annotation(created)["title"], "💬 新话题｜首次命名")
+
+    def test_dual_channel_pbtxt_and_sqlite_fallback_without_ls_env(self):
+        import sqlite3
+
+        app_dir = self.root / "antigravity"
+        ann_dir = app_dir / "annotations"
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        pbtxt_file = ann_dir / f"{ID}.pbtxt"
+        pbtxt_file.write_text(
+            'title:"Initial Title"  last_user_view_time:{seconds:123  nanos:456}',
+            encoding="utf-8",
+        )
+        t_dir = app_dir / "brain" / ID / ".system_generated" / "logs"
+        t_dir.mkdir(parents=True, exist_ok=True)
+        (t_dir / "transcript.jsonl").write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-30T15:00:00Z",
+                "content": "<USER_REQUEST>\n帮我给油猴插件实现双通道写回\n</USER_REQUEST>",
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        db_path = app_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+            "project_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+            (ID, "Initial Title", json.dumps(["file:///D:/work/demo-app"]), "proj-demo", "", 0),
+        )
+        conn.commit()
+        conn.close()
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with adapter.AgyBackend(data_root=app_dir, allow_pbtxt_fallback=True) as backend:
+                self.assertFalse(backend.has_rpc)
+                conv = backend.read(ID)
+                self.assertEqual(conv["read_backend"], "pbtxt_fallback")
+                self.assertEqual(conv["name"], "Initial Title")
+                self.assertEqual(conv["projectId"], "proj-demo")
+                self.assertEqual(conv["cwd"], "D:/work/demo-app")
+                self.assertFalse(conv["is_subagent"])
+
+                out = title.process_thread(
+                    backend,
+                    lambda _: ({"action": "rename", "title": "🧩 双通道写回｜pbtxt 兜底适配", "reason": "明确目标"}, {}),
+                    ID,
+                    self.root / "data",
+                    self.config,
+                    apply=True,
+                )
+                self.assertEqual(out["status"], "renamed")
+                self.assertEqual(out["write_backend"], "pbtxt_fallback")
+                raw_after = pbtxt_file.read_text(encoding="utf-8")
+                self.assertIn("last_user_view_time:{seconds:123  nanos:456}", raw_after)
+                self.assertEqual(adapter.parse_pbtxt_annotation(raw_after)["title"], "🧩 双通道写回｜pbtxt 兜底适配")
+
+            # 禁用回退时应明确报错
+            with self.assertRaises(adapter.BackendError):
+                with adapter.AgyBackend(data_root=app_dir, allow_pbtxt_fallback=False):
+                    pass
+
+    def test_data_dir_unifies_with_plugin_data_and_filters_cli_stop_event(self):
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("OIL_AGY_TITLE_DATA", "PLUGIN_DATA", "OIL_AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            expected = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "oil-agy-title"
+            self.assertEqual(title.data_dir(), expected)
+
+        cli_event = {
+            "conversationId": ID,
+            "transcriptPath": "C:/Users/Administrator/.gemini/antigravity-cli/brain/x/transcript.jsonl",
+            "terminationReason": "NO_TOOL_CALL",
+        }
+        desktop_event = {
+            "conversationId": ID,
+            "transcriptPath": "C:/Users/Administrator/.gemini/antigravity/brain/x/transcript.jsonl",
+            "terminationReason": "NO_TOOL_CALL",
+        }
+        self.assertFalse(title.should_handle_stop_event(cli_event))
+        self.assertTrue(title.should_handle_stop_event(desktop_event))
+
 
 if __name__ == "__main__":
     unittest.main()

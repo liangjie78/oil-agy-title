@@ -1,6 +1,6 @@
 # oil-agy-title
 
-> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造移植的**二次开发插件**，专为 **Google Antigravity（反重力）** 生态专属打造。核心命名规范、Prompt 策略、防抖保护与归档设计均源自上游原仓库，本仓库在此基础上完成了 Antigravity 原生插件、异步后台 `Stop` Hook、`ConversationService` 接口及 `agy` 隔离无头独立模型引擎的完整适配。
+> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title) 与 [oil-oil/oil-agy-title](https://github.com/oil-oil/oil-agy-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造适配的 **Google Antigravity** 跨平台（Windows / macOS / Linux）插件。核心命名规范、Prompt 策略、防抖保护、归档设计与双通道 `.pbtxt` 兜底均参考自上游原仓库，本仓库在此基础上提供 Windows 原生 `hooks.json`、`msvcrt` 文件锁、隔离无工具 `stream-json` 模型调用与可选闲置归档。
 
 让 Antigravity 的话题标题跟上你正在做的事情。每轮对话结束后，自动在后台参考最近 3～5 轮内容更新标题，话题再多，也更容易找到。
 
@@ -72,7 +72,7 @@ cp -R ./oil-agy-title ~/.gemini/config/plugins/oil-agy-title
 | 插件结构 | `.codex-plugin/plugin.json` + `hooks/hooks.json` | 原生 `plugin.json` + 插件根目录 `hooks.json` + `skills/` |
 | 异步触发 | Codex 原生 `async: true` Stop Hook | 入口脚本 detached 派生后台 `hook-worker` 并立即返回 `{}` |
 | 读取对话 | `codex app-server` JSON-RPC `thread/read` | 直接解析 Antigravity `transcript.jsonl` |
-| 改名与归档 | App Server `thread/name/set` + 宿主工具 | 本地 `ConversationService` HTTP+JSON（`GetConversation` / `UpdateConversation` / `ListConversations`） |
+| 改名与归档 | App Server `thread/name/set` + 宿主工具 | 双通道读写：对话内 Skill 调用优先走 `ConversationService`（`GetConversation` / `UpdateConversation`，立即热刷新）；`Stop` Hook 未注入本地服务环境变量时自动降级为只读 SQLite + 原子更新 `annotations/<id>.pbtxt`（重载或刷新会话状态后同步到侧边栏） |
 | 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | `agy --input-format stream-json --output-format stream-json --json-schema`（默认 `gemini-4-hydrogen-low`），stdin 传入脱敏摘要、隔离工作区禁用工具、最小环境变量及 `OIL_AGY_TITLE_WORKER=1` 防递归 |
 
 目前为**预览版**，Windows 环境已完成单元测试（7/7）、`doctor` 环境检查及真实话题 `--apply` 改名读回验收；macOS / Linux 已保留 POSIX 进程锁与后台派生适配，欢迎实测反馈。
