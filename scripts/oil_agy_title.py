@@ -20,6 +20,7 @@ from agy_adapter import (
     AgyBackend,
     BackendError,
     ModelSkipped,
+    app_data_dir,
     detached_process_options,
     find_agy,
     generate_title,
@@ -38,6 +39,7 @@ DEFAULTS = {
     "max_context_chars": 14000,
     "model_timeout_seconds": 100,
     "max_parallel_workers": 2,
+    "allow_pbtxt_fallback": True,
 }
 EMOJI = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
 POLICY_VERSION = 8
@@ -47,9 +49,7 @@ def data_dir():
     override = os.environ.get("OIL_AGY_TITLE_DATA") or os.environ.get("PLUGIN_DATA")
     if override:
         return Path(override).expanduser()
-    gemini_dir = os.environ.get("ANTIGRAVITY_GEMINI_DIR")
-    base = Path(gemini_dir) if gemini_dir else Path.home() / ".gemini"
-    return base / "config" / "oil-agy-title"
+    return app_data_dir() / "plugin_data" / "oil-agy-title"
 
 
 def read_json(path, default=None):
@@ -80,6 +80,8 @@ def load_config(root):
     config = DEFAULTS | read_json(root / "config.json")
     if not isinstance(config["enabled"], bool):
         raise ValueError("enabled 必须是布尔值")
+    if not isinstance(config["allow_pbtxt_fallback"], bool):
+        raise ValueError("allow_pbtxt_fallback 必须是布尔值")
     for key, lower, upper in (
         ("recent_turns", 3, 5),
         ("max_context_chars", 3000, 20000),
@@ -419,6 +421,8 @@ def _process_thread(backend, generator, thread_id, root, config, *, apply=False,
                 return {"status": pending}
         else:
             thread = backend.read(thread_id)
+        if thread.get("parentThreadId") or thread.get("is_subagent"):
+            return {"status": "subagent"}
         before = snapshot(thread, config)
         if not before["has_messages"]:
             return {"status": "empty"}
@@ -517,6 +521,9 @@ def _process_thread(backend, generator, thread_id, root, config, *, apply=False,
             state.pop("pending_title", None)
             result["status"] = "renamed"
             result["verification"] = "metadata_verified"
+            write_backend = getattr(backend, "last_write_backend", None)
+            if write_backend and write_backend != "none":
+                result["write_backend"] = write_backend
         else:
             result["status"] = "kept"
         state["last_fingerprint"] = before["fingerprint"]
@@ -541,20 +548,25 @@ def doctor(binary, root, config, thread_id=None):
         "model_available": (config["model"] in available_models) if available_models else "unknown",
         "config": config,
         "data_dir": str(root),
+        "app_data_dir": str(app_data_dir()),
         "conversation_service": "not_checked",
+        "pbtxt_fallback": "enabled" if config["allow_pbtxt_fallback"] else "disabled",
         "hooks_file": str(ROOT / "hooks.json"),
         "hooks_exists": (ROOT / "hooks.json").is_file(),
     }
     try:
-        with AgyBackend() as backend:
+        with AgyBackend(allow_pbtxt_fallback=config["allow_pbtxt_fallback"]) as backend:
             cid = thread_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             if cid:
                 thread = backend.read(valid_id(cid))
                 snap = snapshot(thread, config)
-                output["thread"] = {k: snap[k] for k in ("title", "latest_id", "has_messages")}
-            else:
+                output["thread"] = {
+                    **{k: snap[k] for k in ("title", "latest_id", "has_messages")},
+                    "read_backend": thread.get("read_backend", "unknown"),
+                }
+            elif backend.has_rpc:
                 next(backend.list_threads(archived=False), None)
-            output["conversation_service"] = "ok"
+            output["conversation_service"] = "ok" if backend.has_rpc else "unavailable (pbtxt fallback)"
     except BackendError as exc:
         output["conversation_service"] = f"error: {exc}"
     return output
@@ -578,8 +590,19 @@ def minimal_hook_payload(event: dict) -> dict:
     return payload
 
 
+def is_desktop_stop_event(event: dict) -> bool:
+    """过滤显式来自 antigravity-cli 等非桌面端临时会话的 Stop 事件。"""
+    for key in ("transcriptPath", "artifactDirectoryPath"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = val.replace("\\", "/").lower()
+            if "/antigravity-cli/" in norm:
+                return False
+    return True
+
+
 def should_handle_stop_event(event) -> bool:
-    """兼容官方 Stop Hook 载荷（不强制 hookEventName），过滤非 Stop、续跑或异常终止事件。"""
+    """兼容官方 Stop Hook 载荷（不强制 hookEventName），过滤非 Stop、非桌面端、续跑或异常终止事件。"""
     if not isinstance(event, dict):
         return False
     if event.get("hookEventName") not in (None, "", "Stop"):
@@ -587,9 +610,11 @@ def should_handle_stop_event(event) -> bool:
     if event.get("continuationActive"):
         return False
     reason = str(event.get("terminationReason") or "").strip().lower()
-    if reason in ("user_canceled", "canceled", "error"):
+    if reason in ("user_canceled", "canceled", "error", "terminal_custom_hook"):
         return False
     if isinstance(event.get("error"), str) and event["error"].strip():
+        return False
+    if not is_desktop_stop_event(event):
         return False
     if not event.get("conversationId"):
         return False
@@ -635,7 +660,11 @@ def run_hook_worker(payload_file: Path, root: Path, config: dict):
         cwd_hint = event.get("cwd") or (event.get("workspacePaths") or [""])[0]
         cwd_hints = {thread_id: cwd_hint} if cwd_hint else {}
         binary = find_agy(config["agy_bin"])
-        with AgyBackend(transcript_hints=transcript_hints, cwd_hints=cwd_hints) as backend:
+        with AgyBackend(
+            transcript_hints=transcript_hints,
+            cwd_hints=cwd_hints,
+            allow_pbtxt_fallback=config["allow_pbtxt_fallback"],
+        ) as backend:
             result = process_thread(
                 backend,
                 lambda context: limited_title(
@@ -676,6 +705,7 @@ def main():
     p.add_argument("--model")
     p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     p.add_argument("--agy-bin")
+    p.add_argument("--allow-pbtxt-fallback", action=argparse.BooleanOptionalAction, default=None)
     for name in ("rename", "lock", "unlock"):
         p = sub.add_parser(name)
         p.add_argument("thread_id", nargs="?", default=os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
@@ -718,14 +748,28 @@ def main():
                     changes["effort"] = args.effort
                 if args.agy_bin:
                     changes["agy_bin"] = find_agy(args.agy_bin)
+                if args.allow_pbtxt_fallback is not None:
+                    changes["allow_pbtxt_fallback"] = args.allow_pbtxt_fallback
             atomic_json(config_path, changes)
             print(json.dumps(load_config(root), ensure_ascii=False))
             return 0
         if args.command == "status":
+            recent_logs = []
+            log_dir = root / "logs"
+            if log_dir.is_dir():
+                log_files = sorted(log_dir.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+                for lp in log_files[:5]:
+                    try:
+                        lines = [ln for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                        if lines:
+                            recent_logs.append({"conversation_id": lp.stem, **json.loads(lines[-1])})
+                    except (OSError, ValueError):
+                        continue
             print(json.dumps({
                 "config": config,
                 "data_dir": str(root),
                 "tracked_threads": len(list((root / "threads").glob("*.json"))),
+                "recent_logs": recent_logs,
             }, ensure_ascii=False))
             return 0
         if args.command == "usage":
@@ -738,7 +782,7 @@ def main():
             if not args.thread_id:
                 raise ValueError("缺少会话 ID；请传入 thread_id 或在 Antigravity 会话内运行")
             thread_id = valid_id(args.thread_id)
-            with AgyBackend() as backend:
+            with AgyBackend(allow_pbtxt_fallback=config["allow_pbtxt_fallback"]) as backend:
                 if args.command in ("lock", "unlock"):
                     with thread_lock(root, thread_id) as acquired:
                         if not acquired:
