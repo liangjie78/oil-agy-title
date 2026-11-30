@@ -297,11 +297,20 @@ class OilAgyTitleTests(unittest.TestCase):
             captured["hooks"] = json.loads(hooks_file.read_text(encoding="utf-8"))
             deny_proc = real_run(
                 [sys.executable, "-X", "utf8", str(deny_file)],
+                input=json.dumps({"toolCall": {"name": "run_command"}}),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
             )
             captured["deny_out"] = json.loads(deny_proc.stdout)
+            allow_proc = real_run(
+                [sys.executable, "-X", "utf8", str(deny_file)],
+                input=json.dumps({"toolCall": {"name": "finish"}}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            captured["allow_finish_out"] = json.loads(allow_proc.stdout)
             stdout = "\n".join([
                 json.dumps({"event": "init", "conversation_id": ID2}),
                 json.dumps({
@@ -348,6 +357,7 @@ class OilAgyTitleTests(unittest.TestCase):
         self.assertIn("PreToolUse", captured["hooks"]["oil-agy-title-deny-tools"])
         self.assertEqual(captured["hooks"]["oil-agy-title-deny-tools"]["PreToolUse"][0]["matcher"], "")
         self.assertEqual(captured["deny_out"]["decision"], "deny")
+        self.assertEqual(captured["allow_finish_out"]["decision"], "allow")
         self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", captured["env"])
 
     def test_generate_json_rejects_tool_calls(self):
