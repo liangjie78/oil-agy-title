@@ -1,0 +1,11 @@
+{
+  "oil-agy-title": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -X utf8 ./scripts/oil_agy_title.py hook",
+        "timeout": 15
+      }
+    ]
+  }
+}
