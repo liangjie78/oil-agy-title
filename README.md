@@ -1,44 +1,80 @@
 # oil-agy-title
 
-将 [oil-codex-title](https://github.com/oil-oil/oil-codex-title) 完整移植到 **Google Antigravity** 的原生插件。每轮对话结束后，通过 `Stop` Hook 派生后台独立轻量模型（默认 `gemini-4-hydrogen-low`，复用当前 Antigravity 额度、无需额外 API Key），按用户主要交流语言维护稳定的 **「类别 emoji + 对象｜目标」** 标题。
+> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造移植的**二次开发插件**，专为 **Google Antigravity（反重力）** 生态专属打造。核心命名规范、Prompt 策略、防抖保护与归档设计均源自上游原仓库，本仓库在此基础上完成了 Antigravity 原生插件、异步后台 `Stop` Hook、`ConversationService` 接口及 `agy -p` 独立模型引擎的完整适配。
 
-## 核心特性
+让 Antigravity 的话题标题跟上你正在做的事情。每轮对话结束后，自动在后台参考最近 3～5 轮内容更新标题，话题再多，也更容易找到。
 
-- **零阻塞后台命名**：`Stop` Hook 入口读取 payload 后立刻 detached 派生后台 worker 并返回 `{}`，不卡住对话结束。
-- **复用 Antigravity 账号额度**：独立调用 `agy --model gemini-4-hydrogen-low --output-format json --json-schema`，无需配置第三方 Key，且带防重入标记 `OIL_AGY_TITLE_WORKER=1` 杜绝递归。
-- **原生 ConversationService 对接**：通过 `GetConversation` / `UpdateConversation` / `ListConversations` 读写标题与归档，直接解析 `transcript.jsonl` 提取近期 3～5 轮用户目标。
-- **完整保留原版策略**：emoji 类别稳定、多语言不漂移、指纹去重、纯确认跳过、手动改名自动锁定、同项目重名消歧、用量账本与可选闲置归档。
+## 一眼看出正在做什么
 
-## 安装方式
+以下为命名效果示例：
 
-将整个 `oil-agy-title` 目录复制到 Antigravity 全局插件目录即可自动发现启用：
+| 原来的标题 | 更容易找回的标题 |
+| --- | --- |
+| 回应中文问候 | 🧩 邮箱验证码｜过期排查 |
+| 确认注册功能 | 🧩 支付回调｜重复发货修复 |
+| 讨论视频标题 | 🎬 图像模型评测｜视频策划 |
+| 继续修改 | 🎨 登录表单｜布局优化 |
+| 把 codex 插件移植到反重力 | 🧩 oil-codex-title｜移植到 Antigravity |
 
-- **Windows**：`%USERPROFILE%\.gemini\config\plugins\oil-agy-title`
-- **macOS / Linux**：`~/.gemini/config/plugins/oil-agy-title`
+统一采用 **「类别 emoji + 对象｜目标」**，先找对象，再看正在做什么。
 
-或通过 CLI 安装：
+- **对象在前**：把“登录表单”“邮箱验证码”等辨识词放到前面，默认省略外层已有的项目名。
+- **类别固定**：🎬 内容制作、🧩 工具开发、🔎 对比调研、🎨 页面设计、📝 方法整理、📅 日程安排、⚙️ 环境配置、💬 一般讨论。同一个视频进入修改阶段，也不会因此换成开发图标。
+- **名称稳定**：准确的对象名称尽量不变；旧标题整理一次，之后只在工作目标实质变化时更新；“继续”“推送”不会取代主线。
+- **不打断对话**：`Stop` Hook 入口立即派生独立后台进程后秒退 `{}`，由独立的 `gemini-4-hydrogen-low` 模型通过 `agy -p` 后台命名，不卡住对话结束，也不往原对话里添加消息。
+- **零额外 API Key**：直接复用当前已登录的 Antigravity 账号额度，无需额外申请或配置第三方密钥。
+- **跟随你的语言**：根据最近几轮用户消息的主要语言命名，保留产品名与技术标识符；偶尔一句外语不会让标题来回切换。例如：`🧩 Email verification｜Fix expiry`。
+- **减少重复消耗**：稳定标题后的纯确认轮次可免模型保留，支持通过 `usage` 查看命名与归档评估的实际 Token 用量。
+- **由你控制**：可以预览新标题、固定喜欢的名称，也可以随时暂停、恢复或切换独立命名模型。
+- **可选闲置归档**：定期收起长期未聊、已经完成的话题，自动保护置顶、星标、自定义分组与待办。默认关闭，先预览再开启。
+
+## 让 Antigravity 帮你安装
+
+复制下面这段话发给 Antigravity：
+
+```text
+帮我查找 GitHub 仓库 liangjie78/oil-agy-title，下载并安装到 Antigravity 全局插件目录（~/.gemini/config/plugins/oil-agy-title），运行 doctor 检查环境是否就绪，并帮我预览一次当前话题的新标题。
+```
+
+或者手动安装：
 
 ```bash
+# 方式 1：使用 agy CLI 安装
+git clone https://github.com/liangjie78/oil-agy-title.git
 agy plugin install ./oil-agy-title
+
+# 方式 2：直接复制到全局插件目录
+# Windows (PowerShell)
+Copy-Item -Recurse -Force ./oil-agy-title "$env:USERPROFILE\.gemini\config\plugins\oil-agy-title"
+
+# macOS / Linux
+cp -R ./oil-agy-title ~/.gemini/config/plugins/oil-agy-title
 ```
 
-## 验证与常用命令
+安装后，在新话题里正常聊天即可。默认使用 **Gemini 4 Hydrogen (Low)**（`gemini-4-hydrogen-low`），消耗当前 Antigravity 账号的模型额度。
 
-```bash
-# 环境自检
-python -X utf8 ./scripts/oil_agy_title.py doctor
+## 日常怎么用
 
-# 预览当前话题新标题
-python -X utf8 ./scripts/oil_agy_title.py rename
+直接对 Antigravity 说：
 
-# 立即应用新标题
-python -X utf8 ./scripts/oil_agy_title.py rename --apply
+- “预览这个话题的新标题。”
+- “给当前话题应用新标题。”
+- “固定这个话题的标题。” / “解锁这个话题的标题。”
+- “暂停自动命名。” / “恢复自动命名。”
+- “把命名模型切换成 `gemini-3.8-flash-low`。”
+- “查看自动命名的用量统计。”
+- “预览可以归档的闲置话题。”
 
-# 切换模型 / 暂停 / 恢复 / 用量
-python -X utf8 ./scripts/oil_agy_title.py configure --model gemini-4-hydrogen-low
-python -X utf8 ./scripts/oil_agy_title.py pause
-python -X utf8 ./scripts/oil_agy_title.py resume
-python -X utf8 ./scripts/oil_agy_title.py usage
-```
+## 与原版 `oil-codex-title` 的主要适配差异
 
-安装后在对话中直接说“预览这个话题的新标题”“固定当前标题”“暂停自动命名”“预览可归档的闲置话题”即可由内置 Skill 自动调用。
+| 模块 | 原版（Codex） | 本移植版（Antigravity 专属） |
+| :--- | :--- | :--- |
+| 插件结构 | `.codex-plugin/plugin.json` + `hooks/hooks.json` | 原生 `plugin.json` + 插件根目录 `hooks.json` + `skills/` |
+| 异步触发 | Codex 原生 `async: true` Stop Hook | 入口脚本 detached 派生后台 `hook-worker` 并立即返回 `{}` |
+| 读取对话 | `codex app-server` JSON-RPC `thread/read` | 直接解析 Antigravity `transcript.jsonl` |
+| 改名与归档 | App Server `thread/name/set` + 宿主工具 | 本地 `ConversationService` HTTP+JSON（`GetConversation` / `UpdateConversation` / `ListConversations`） |
+| 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | `agy -p --json-schema --output-format json`（默认 `gemini-4-hydrogen-low`），带 `OIL_AGY_TITLE_WORKER=1` 防递归 |
+
+目前为**预览版**，Windows 环境已完成单元测试（7/7）、`doctor` 环境检查及真实话题 `--apply` 改名读回验收；macOS / Linux 已保留 POSIX 进程锁与后台派生适配，欢迎实测反馈。
+
+[详细使用与数据说明](docs/使用与边界.md) · [归档规则](docs/归档工作流.md) · [上游原仓库 (oil-oil/oil-codex-title)](https://github.com/oil-oil/oil-codex-title) · [MIT 许可证](LICENSE)

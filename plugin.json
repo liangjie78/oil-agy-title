@@ -1,12 +1,12 @@
 {
   "name": "oil-agy-title",
   "version": "0.1.0",
-  "description": "在每轮对话结束后，用独立轻量模型按用户主要交流语言维护稳定的 emoji 话题标题，支持手动控制与闲置归档。",
+  "description": "基于 oil-oil/oil-codex-title 改造的 Google Antigravity 专属话题自动命名插件：每轮对话结束后用独立轻量模型维护稳定的 emoji 话题标题，支持手动控制与闲置归档。",
   "author": {
-    "name": "oil (ported to Antigravity)"
+    "name": "liangjie78 (ported from oil-oil/oil-codex-title)"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/oil-oil/oil-codex-title"
+    "url": "https://github.com/liangjie78/oil-agy-title"
   }
 }
