@@ -28,6 +28,7 @@ description: >-
 1. 预览新标题：`run.py rename [话题ID]`（不写入，只返回候选结果）。
 2. 立即改名：`run.py rename [话题ID] --apply`（写入 `ConversationService/UpdateConversation` 并读回核验）。
 3. `locked` 或 `manual_title` 表示标题受保护；仅当用户明确要求覆盖时，先执行 `run.py unlock [话题ID]` 再重试。
+4. `write_requires_live_service` 表示当前环境只能预览标题。写入需从具备实时服务连接的会话运行。
 
 ## 暂停与保护
 
@@ -36,7 +37,7 @@ description: >-
 
 ## 可选闲置归档
 
-默认关闭，不由 `Stop` Hook 触发：
+默认关闭，需在能连接 `ConversationService` 的环境中手动运行：
 1. 首次先执行预览：`archive.py scan --live --limit 10`（自动保护当前会话、置顶、星标、自定义分组、运行中、子会话及已锁定话题）。
 2. 用户确认规则后启用：`archive.py enable`。
 3. 逐条复核并归档：`archive.py archive <话题ID>`（内部自动 `check` 并调用 `UpdateConversation(archived=true)`）。

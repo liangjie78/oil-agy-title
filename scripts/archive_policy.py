@@ -31,6 +31,12 @@ MAX_CONTEXT_CHARS = 12000
 DEFAULT_BUDGET_SECONDS = 150
 MIN_MODEL_WINDOW_SECONDS = 20
 POLICY = {"enabled": False, "completed_days": 14, "inactive_days": 30, "protected_ids": []}
+CLASSIFICATION_REASONS = {
+    "completed": "目标已交付",
+    "no_pending": "未发现明确待办",
+    "open": "存在明确待办",
+    "uncertain": "无法确认已完成",
+}
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -110,7 +116,7 @@ def activity(thread):
 def protected(thread, tid, cfg, root, current_id=None):
     if tid in cfg["protected_ids"] or (current_id and tid == current_id):
         return True
-    if thread.get("ephemeral") or thread.get("parentThreadId"):
+    if thread.get("ephemeral") or thread.get("parentThreadId") or thread.get("is_subagent"):
         return True
     if thread.get("pinned") or thread.get("starred") or thread.get("conversationGroupId"):
         return True
@@ -296,7 +302,8 @@ def scan(
                             accounting.outcome = "stale"
                             counts["stale"] += 1
                             continue
-                        state.update(classification=result["classification"], reason=result["reason"][:200], usage=usage)
+                        classification = result["classification"]
+                        state.update(classification=classification, reason=CLASSIFICATION_REASONS[classification], usage=usage)
                         atomic_json(record_path(root, tid), state)
                         accounting.outcome = "evaluated"
                 if eligible(state.get("classification"), age, cfg):
@@ -305,7 +312,7 @@ def scan(
                         "title": thread.get("name") or "",
                         "fingerprint": fingerprint,
                         "idle_days": int(age / DAY),
-                        "reason": state["reason"],
+                        "reason": CLASSIFICATION_REASONS[state["classification"]],
                     })
                 else:
                     counts["kept"] += 1
@@ -423,7 +430,7 @@ def main():
                     raise ValueError("扫描时间预算必须在 1～600 秒之间")
             config = load_config(root)
             binary = find_agy(config["agy_bin"])
-            with AgyBackend() as backend:
+            with AgyBackend(allow_pbtxt_fallback=False) as backend:
                 if args.command == "scan":
                     fn = (lambda context, **kw: classify(binary, root, config, context, **kw)) if args.live else None
                     result = scan(

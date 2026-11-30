@@ -1,8 +1,8 @@
 # oil-agy-title
 
-> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title) 与 [oil-oil/oil-agy-title](https://github.com/oil-oil/oil-agy-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造适配的 **Google Antigravity** 跨平台（Windows / macOS / Linux）插件。核心命名规范、Prompt 策略、防抖保护、归档设计与双通道 `.pbtxt` 兜底均参考自上游原仓库，本仓库在此基础上提供 Windows 原生 `hooks.json`、`msvcrt` 文件锁、隔离无工具 `stream-json` 模型调用与可选闲置归档。
+> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title) 与 [oil-oil/oil-agy-title](https://github.com/oil-oil/oil-agy-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造适配的 **Google Antigravity** 跨平台（Windows / macOS / Linux）插件，保留上游的命名规范、防抖和归档策略。
 
-让 Antigravity 的话题标题跟上你正在做的事情。每轮对话结束后，自动在后台参考最近 3～5 轮内容更新标题，话题再多，也更容易找到。
+让 Antigravity 的话题标题跟上你正在做的事情。当宿主向 Stop Hook 提供会话服务凭据时，插件在对话完全结束后参考近期用户消息更新标题。缺少服务凭据的环境仍支持手动预览。
 
 ## 一眼看出正在做什么
 
@@ -21,7 +21,7 @@
 - **对象在前**：把“登录表单”“邮箱验证码”等辨识词放到前面，默认省略外层已有的项目名。
 - **类别固定**：🎬 内容制作、🧩 工具开发、🔎 对比调研、🎨 页面设计、📝 方法整理、📅 日程安排、⚙️ 环境配置、💬 一般讨论。同一个视频进入修改阶段，也不会因此换成开发图标。
 - **名称稳定**：准确的对象名称尽量不变；旧标题整理一次，之后只在工作目标实质变化时更新；“继续”“推送”不会取代主线。
-- **不打断对话**：`Stop` Hook 入口立即派生独立后台进程后秒退 `{}`，由独立的 `gemini-4-hydrogen-low` 模型在隔离无工具工作区中通过 `agy --input-format stream-json` 后台命名，不卡住对话结束，也不往原对话里添加消息。
+- **后台命名**：`Stop` Hook 让独立的 `gemini-4-hydrogen-low` 模型生成标题。专用会话使用严格权限，仅允许结构化输出所需的 `finish`。
 - **零额外 API Key**：直接复用当前已登录的 Antigravity 账号额度，无需额外申请或配置第三方密钥。
 - **跟随你的语言**：根据最近几轮用户消息的主要语言命名，保留产品名与技术标识符；偶尔一句外语不会让标题来回切换。例如：`🧩 Email verification｜Fix expiry`。
 - **减少重复消耗**：稳定标题后的纯确认轮次可免模型保留，支持通过 `usage` 查看命名与归档评估的实际 Token 用量。
@@ -72,9 +72,9 @@ cp -R ./oil-agy-title ~/.gemini/config/plugins/oil-agy-title
 | 插件结构 | `.codex-plugin/plugin.json` + `hooks/hooks.json` | 原生 `plugin.json` + 插件根目录 `hooks.json` + `skills/` |
 | 异步触发 | Codex 原生 `async: true` Stop Hook | 入口脚本 detached 派生后台 `hook-worker` 并立即返回 `{}` |
 | 读取对话 | `codex app-server` JSON-RPC `thread/read` | 直接解析 Antigravity `transcript.jsonl` |
-| 改名与归档 | App Server `thread/name/set` + 宿主工具 | 双通道读写：对话内 Skill 调用优先走 `ConversationService`（`GetConversation` / `UpdateConversation`，立即热刷新）；`Stop` Hook 未注入本地服务环境变量时自动降级为只读 SQLite + 原子更新 `annotations/<id>.pbtxt`（重载或刷新会话状态后同步到侧边栏） |
-| 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | `agy --input-format stream-json --output-format stream-json --json-schema`（默认 `gemini-4-hydrogen-low`），stdin 传入脱敏摘要、隔离工作区禁用工具、最小环境变量及 `OIL_AGY_TITLE_WORKER=1` 防递归 |
+| 改名与归档 | App Server `thread/name/set` + 宿主工具 | `ConversationService` 负责所有写入。缺少服务凭据时，SQLite 和 `.pbtxt` 仅用于预览标题 |
+| 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | 专用 `agy` 会话通过 `PreInvocation` 注入脱敏摘录，以 `PreToolUse` 限制工具并验证 `finish`。保留 `OIL_AGY_TITLE_WORKER=1` 防递归 |
 
-目前为**预览版**，Windows 环境已完成单元测试（7/7）、`doctor` 环境检查及真实话题 `--apply` 改名读回验收；macOS / Linux 已保留 POSIX 进程锁与后台派生适配，欢迎实测反馈。
+目前为**预览版**。用 `python -X utf8 -m unittest discover -s tests -v` 运行回归测试。
 
 [详细使用与数据说明](docs/使用与边界.md) · [归档规则](docs/归档工作流.md) · [上游原仓库 (oil-oil/oil-codex-title)](https://github.com/oil-oil/oil-codex-title) · [MIT 许可证](LICENSE)

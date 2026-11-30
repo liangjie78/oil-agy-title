@@ -24,7 +24,9 @@ from agy_adapter import (
     detached_process_options,
     find_agy,
     generate_title,
+    locate_transcript,
     process_options,
+    redact_sensitive_text,
 )
 import file_lock
 from usage_ledger import usage_report, usage_scope
@@ -42,7 +44,7 @@ DEFAULTS = {
     "allow_pbtxt_fallback": True,
 }
 EMOJI = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
-POLICY_VERSION = 8
+POLICY_VERSION = 9
 
 
 def data_dir():
@@ -166,6 +168,10 @@ def read_settled_thread(backend, thread_id, event_turn=None, timeout=5):
     deadline = time.monotonic() + timeout
     while True:
         thread = backend.read(thread_id)
+        if thread.get("read_backend") == "pbtxt_fallback":
+            return thread, "write_requires_live_service"
+        if thread.get("status", {}).get("type") != "idle":
+            return thread, "turn_not_settled"
         turns = thread.get("turns", [])
         if not turns:
             if time.monotonic() >= deadline:
@@ -193,7 +199,8 @@ def audit(root, thread_id, result):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.stat().st_size > 256 * 1024:
         os.replace(path, path.with_suffix(".previous.jsonl"))
-    entry = {"time": int(time.time()), **result}
+    fields = ("status", "action", "skip_reason", "usage", "verification", "write_backend", "error_type")
+    entry = {"time": int(time.time()), **{key: result[key] for key in fields if key in result}}
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -255,7 +262,7 @@ def _shrink_for_naming(text: str, limit: int) -> str:
 
     shrunk = re.sub(r"```[\s\S]*?```", _replace_fence, text)
     shrunk = re.sub(r"\n{3,}", "\n\n", shrunk).strip()
-    return shrunk[:limit]
+    return redact_sensitive_text(shrunk)[:limit]
 
 
 def snapshot(thread, config):
@@ -277,27 +284,27 @@ def snapshot(thread, config):
     title = thread.get("name") or ""
     selected = effective[-config["recent_turns"]:]
     budget = config["max_context_chars"]
-    per_message = max(200, (budget - 2000) // max(1, sum(len(t["messages"]) for t in selected)))
+    per_message = min(450, (budget - 1000) // max(1, len(selected)))
     recent = [{
-        "id": t["id"],
         "messages": [
             {
                 "role": m["role"],
-                "text": _shrink_for_naming(m["text"], min(per_message, 800 if m["role"] == "user" else 300)),
+                "text": _shrink_for_naming(m["text"], per_message),
             }
             for m in t["messages"]
+            if m["role"] == "user"
         ],
     } for t in selected]
     original = ""
     if effective:
         original = _shrink_for_naming(
             next(m["text"] for m in effective[0]["messages"] if m["role"] == "user"),
-            600,
+            240,
         )
     latest_id = turns[-1]["id"] if turns else None
     context = {
-        "current_title": title,
-        "project_hint": project_hint(thread),
+        "current_title": _shrink_for_naming(title, 48),
+        "project_hint": redact_sensitive_text(project_hint(thread)),
         "original_goal": original,
         "recent_turns": recent,
     }
@@ -354,9 +361,12 @@ def validate_candidate(candidate, current_title):
             raise ValueError("标题含控制字符")
         if re.search(r"[A-Za-z]:[\\/]|\\\\", title):
             raise ValueError("标题含 Windows 绝对路径")
-        if any(x in title for x in ("\n", "\r", "`", "https://", "http://", "@", "/Users/", "sk-")):
+        if redact_sensitive_text(title) != title or any(
+            x in title for x in ("\n", "\r", "`", "https://", "http://", "@", "/Users/", "sk-")
+        ):
             raise ValueError("标题含不允许的格式或私人信息")
-    return {**candidate, "reason": candidate["reason"][:300]}
+    reason = "标题符合结构要求" if candidate["action"] == "rename" else "保留原标题"
+    return {**candidate, "reason": reason}
 
 
 def confirmation_only(thread, state, config):
@@ -421,6 +431,8 @@ def _process_thread(backend, generator, thread_id, root, config, *, apply=False,
                 return {"status": pending}
         else:
             thread = backend.read(thread_id)
+        if apply and thread.get("read_backend") == "pbtxt_fallback":
+            return {"status": "write_requires_live_service"}
         if thread.get("parentThreadId") or thread.get("is_subagent"):
             return {"status": "subagent"}
         before = snapshot(thread, config)
@@ -495,7 +507,16 @@ def _process_thread(backend, generator, thread_id, root, config, *, apply=False,
             return {"status": "locked"}
         if backend.is_archived(thread_id):
             return {"status": "archived"}
-        after = snapshot(backend.read(thread_id), config)
+        fresh_thread = backend.read(thread_id)
+        if fresh_thread.get("archived") or fresh_thread.get("is_subagent") or fresh_thread.get("parentThreadId"):
+            return {"status": "stale_result"}
+        if wait_settled and (
+            fresh_thread.get("status", {}).get("type") != "idle"
+            or not fresh_thread.get("turns")
+            or fresh_thread["turns"][-1].get("status") != "completed"
+        ):
+            return {"status": "stale_result"}
+        after = snapshot(fresh_thread, config)
         if after["title"] != before["title"] or after["fingerprint"] != before["fingerprint"]:
             return {"status": "stale_result"}
         state.update(
@@ -573,7 +594,7 @@ def doctor(binary, root, config, thread_id=None):
 
 
 def minimal_hook_payload(event: dict) -> dict:
-    """队列文件仅保留后台定位所需的最小字段，避免落盘用户输入原文或错误栈。"""
+    """队列文件保存宿主会话和规范日志位置，省略用户输入。"""
     payload = {"conversationId": valid_id(event["conversationId"])}
     transcript_path = event.get("transcriptPath")
     if isinstance(transcript_path, str) and transcript_path.strip():
@@ -607,10 +628,10 @@ def should_handle_stop_event(event) -> bool:
         return False
     if event.get("hookEventName") not in (None, "", "Stop"):
         return False
-    if event.get("continuationActive"):
+    if event.get("continuationActive") or event.get("fullyIdle") is not True:
         return False
     reason = str(event.get("terminationReason") or "").strip().lower()
-    if reason in ("user_canceled", "canceled", "error", "terminal_custom_hook"):
+    if reason not in ("model_stop", "no_tool_call"):
         return False
     if isinstance(event.get("error"), str) and event["error"].strip():
         return False
@@ -624,10 +645,12 @@ def should_handle_stop_event(event) -> bool:
 
 def spawn_hook_worker(root, event: dict):
     """将 Stop Hook 任务剥离为独立后台进程，避免阻塞 Antigravity 同步 Hook。"""
+    payload = minimal_hook_payload(event)
+    locate_transcript(payload["conversationId"], payload.get("transcriptPath"), data_root=app_data_dir())
     queue_dir = root / "hook-queue"
     queue_dir.mkdir(parents=True, exist_ok=True)
     payload_file = queue_dir / f"{uuid.uuid4().hex}.json"
-    atomic_json(payload_file, minimal_hook_payload(event))
+    atomic_json(payload_file, payload)
     env = os.environ.copy()
     env["OIL_AGY_TITLE_DATA"] = str(root)
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "hook-worker", str(payload_file)]
@@ -643,6 +666,18 @@ def spawn_hook_worker(root, event: dict):
     except Exception:
         payload_file.unlink(missing_ok=True)
         raise
+
+
+def queue_payload_path(root: Path, payload_file: Path) -> Path:
+    queue_dir = (root / "hook-queue").resolve()
+    path = payload_file.absolute()
+    if (
+        path.parent.resolve() != queue_dir
+        or path.resolve() != queue_dir / path.name
+        or not re.fullmatch(r"[0-9a-f]{32}\.json", path.name)
+    ):
+        raise BackendError("后台任务文件不在插件队列中")
+    return path
 
 
 def run_hook_worker(payload_file: Path, root: Path, config: dict):
@@ -681,7 +716,7 @@ def run_hook_worker(payload_file: Path, root: Path, config: dict):
                 audit(root, thread_id, result)
     except Exception as exc:
         try:
-            audit(root, thread_id or "hook-worker", {"status": "error", "error_type": type(exc).__name__, "detail": str(exc)[:200]})
+            audit(root, thread_id or "hook-worker", {"status": "error", "error_type": type(exc).__name__})
         except Exception:
             pass
 
@@ -731,10 +766,11 @@ def main():
             spawn_hook_worker(root, event)
             return 0
         if args.command == "hook-worker":
+            payload_file = queue_payload_path(root, Path(args.payload_file))
             if os.environ.get("OIL_AGY_TITLE_WORKER") == "1" or not config["enabled"]:
-                Path(args.payload_file).unlink(missing_ok=True)
+                payload_file.unlink(missing_ok=True)
                 return 0
-            run_hook_worker(Path(args.payload_file), root, config)
+            run_hook_worker(payload_file, root, config)
             return 0
         if args.command in ("pause", "resume", "configure"):
             config_path = root / "config.json"

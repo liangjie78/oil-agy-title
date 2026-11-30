@@ -137,6 +137,72 @@ class OilAgyTitleTests(unittest.TestCase):
         self.assertEqual(turns[0]["items"][0]["content"][0]["text"], "帮我修复邮箱验证码过期问题")
         self.assertEqual(turns[0]["items"][1]["text"], "已修复邮箱验证码过期校验。")
 
+        t_file.write_text(json.dumps(rows[0]), encoding="utf-8")
+        pending = adapter.parse_transcript_turns(t_file, run_state="RUN_STATE_IDLE")
+        self.assertEqual(pending[0]["status"], "in_progress")
+        self.assertIsNone(pending[0]["completedAt"])
+
+    def test_stop_rename_rechecks_status_after_model_without_transcript_change(self):
+        def reply(context):
+            self.backend.threads[ID]["status"]["type"] = "running"
+            return proposal(context)
+
+        result = title.process_thread(self.backend, reply, ID, self.root, self.config, apply=True, wait_settled=True)
+        self.assertEqual(result["status"], "stale_result")
+        self.assertEqual(self.backend.writes, [])
+
+    def test_transcript_hint_must_match_desktop_session(self):
+        expected = self.root / "brain" / ID / ".system_generated" / "logs" / "transcript.jsonl"
+        expected.parent.mkdir(parents=True)
+        expected.touch()
+        self.assertEqual(adapter.locate_transcript(ID, str(expected), self.root), expected.resolve())
+        with self.assertRaises(adapter.BackendError):
+            adapter.locate_transcript(ID2, str(expected), self.root)
+
+    def test_apply_uses_live_service_and_verifies_new_title(self):
+        transcript = self.root / "brain" / ID / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("\n".join(json.dumps(step) for step in (
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 1, "content": "整理产品视频大纲"},
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 2, "content": "已整理大纲"},
+        )), encoding="utf-8")
+        conv = {
+            "id": ID, "state": {"runState": "RUN_STATE_IDLE"},
+            "annotations": {"title": "原标题", "pinned": True},
+        }
+        with adapter.AgyBackend(address="127.0.0.1:9999", csrf_token="test", data_root=self.root) as backend:
+            def simulate_call(method, request):
+                self.assertEqual(request["conversationId"], ID)
+                if method == "UpdateConversation":
+                    self.assertEqual(set(request["annotations"]), {"title"})
+                    conv["annotations"].update(request["annotations"])
+                else:
+                    self.assertEqual(method, "GetConversation")
+                return copy.deepcopy(conv)
+
+            with mock.patch.object(backend, "call", side_effect=simulate_call):
+                result = title.process_thread(
+                    backend, proposal, ID, self.root / "plugin_data", self.config, apply=True, wait_settled=True,
+                )
+        self.assertEqual(result["status"], "renamed")
+        self.assertEqual(result["verification"], "metadata_verified")
+        self.assertEqual(result["write_backend"], "conversation_service")
+        self.assertEqual(conv["annotations"], {"title": result["title"], "pinned": True})
+        self.assertFalse((self.root / "annotations").exists())
+
+    def test_naming_omits_assistant_text_and_free_form_audit_fields(self):
+        context = title.snapshot(sample_thread(), self.config)["context"]
+        self.assertEqual({m["role"] for t in context["recent_turns"] for m in t["messages"]}, {"user"})
+        sensitive = "仅测试使用的私人备注"
+        result = title.process_thread(
+            self.backend, lambda ctx: ({**proposal(ctx)[0], "reason": sensitive}, {}),
+            ID, self.root, self.config, apply=True,
+        )
+        self.assertEqual(result["status"], "renamed")
+        log = (self.root / "logs" / f"{ID}.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(sensitive, log)
+        self.assertNotIn(result["title"], log)
+
     def test_preview_and_apply_multilingual(self):
         res = title.process_thread(self.backend, proposal, ID, self.root, self.config, apply=False)
         self.assertEqual(res["status"], "preview")
@@ -200,7 +266,8 @@ class OilAgyTitleTests(unittest.TestCase):
         env = os.environ.copy()
         env["OIL_AGY_TITLE_DATA"] = str(self.root)
         env["OIL_AGY_TITLE_WORKER"] = "1"
-        payload = json.dumps({"hookEventName": "Stop", "conversationId": ID, "terminationReason": "NO_TOOL_CALL"})
+        stop_event = {"hookEventName": "Stop", "conversationId": ID, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
+        payload = json.dumps(stop_event)
         proc = subprocess.run([sys.executable, "-X", "utf8", script, "hook"], input=payload, capture_output=True, text=True, encoding="utf-8", env=env)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "{}")
@@ -208,7 +275,7 @@ class OilAgyTitleTests(unittest.TestCase):
 
         # continuationActive=True 也不应派生 worker
         env.pop("OIL_AGY_TITLE_WORKER", None)
-        payload2 = json.dumps({"hookEventName": "Stop", "conversationId": ID, "continuationActive": True})
+        payload2 = json.dumps({**stop_event, "continuationActive": True})
         proc2 = subprocess.run([sys.executable, "-X", "utf8", script, "hook"], input=payload2, capture_output=True, text=True, encoding="utf-8", env=env)
         self.assertEqual(proc2.returncode, 0)
         self.assertEqual(proc2.stdout.strip(), "{}")
@@ -272,7 +339,7 @@ class OilAgyTitleTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, env)
 
-    def test_generate_json_stdin_stream_isolated_hooks_no_cli_prompt(self):
+    def test_generate_json_requires_scoped_session_and_hook_receipt(self):
         policy_path = self.root / "policy.md"
         policy_path.write_text("只返回 JSON。", encoding="utf-8")
         secret_ctx = {
@@ -292,27 +359,31 @@ class OilAgyTitleTests(unittest.TestCase):
             captured["env"] = dict(kwargs.get("env") or {})
             cwd = Path(kwargs["cwd"])
             captured["has_git"] = (cwd / ".git").is_dir()
-            hooks_file = cwd / ".agents" / "hooks.json"
-            deny_file = cwd / ".agents" / "deny_tool.py"
-            captured["hooks"] = json.loads(hooks_file.read_text(encoding="utf-8"))
-            deny_proc = real_run(
-                [sys.executable, "-X", "utf8", str(deny_file)],
-                input=json.dumps({"toolCall": {"name": "run_command"}}),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
+            captured["hooks"] = json.loads((cwd / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            captured["settings"] = json.loads((cwd / "settings.json").read_text(encoding="utf-8"))
+            captured["agent"] = (cwd / ".agents" / "agents" / f"{adapter.TEXT_AGENT}.md").read_text(
+                encoding="utf-8"
             )
-            captured["deny_out"] = json.loads(deny_proc.stdout)
-            allow_proc = real_run(
-                [sys.executable, "-X", "utf8", str(deny_file)],
-                input=json.dumps({"toolCall": {"name": "finish"}}),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-            )
-            captured["allow_finish_out"] = json.loads(allow_proc.stdout)
+
+            def run_hook(action, event):
+                guard = ROOT / "scripts/model_guard.py"
+                proc = real_run(
+                    [sys.executable, "-I", "-X", "utf8", str(guard), action, str(cwd)],
+                    input=json.dumps({"conversationId": ID2, **event}),
+                    capture_output=True, text=True, encoding="utf-8", check=True,
+                )
+                return json.loads(proc.stdout)
+
+            captured["denied_before_context"] = run_hook("tool", {"toolCall": {"name": "finish"}})
+            captured["injection"] = run_hook("context", {})
+            self.assertFalse((cwd / "request.json").exists())
+            captured["deny_out"] = run_hook("tool", {"toolCall": {"name": "view_file"}})
+            captured["allow_finish_out"] = run_hook("tool", {"toolCall": {"name": "finish"}})
             stdout = "\n".join([
-                json.dumps({"event": "init", "conversation_id": ID2}),
+                json.dumps({
+                    "event": "init", "conversation_id": ID2,
+                    "init": {"agent": adapter.TEXT_AGENT, "permission_mode": "strict"},
+                }),
                 json.dumps({
                     "event": "result",
                     "result": {
@@ -325,19 +396,18 @@ class OilAgyTitleTests(unittest.TestCase):
             ]) + "\n"
             return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-        deleted = []
         with mock.patch.dict(
             os.environ,
             {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999", "ANTIGRAVITY_CSRF_TOKEN": "tok-xyz"},
             clear=False,
         ), mock.patch.object(adapter.subprocess, "run", side_effect=fake_run), mock.patch.object(
-            adapter.AgyBackend, "delete_conversation", side_effect=lambda cid: deleted.append(cid) or True
-        ):
+            adapter.AgyBackend, "call"
+        ) as host_call:
             result, usage = adapter.generate_json(
                 "agy", self.config, secret_ctx, policy_path, adapter.SCHEMA
             )
 
-        self.assertEqual(deleted, [ID2])
+        host_call.assert_not_called()
 
         self.assertEqual(result["title"], "🧩 密钥校验｜脱敏排查")
         self.assertEqual(usage["input_tokens"], 50)
@@ -349,16 +419,36 @@ class OilAgyTitleTests(unittest.TestCase):
         cmd_str = " ".join(captured["args"])
         self.assertNotIn("sk-testsecret1234567890abcdef", cmd_str)
         self.assertNotIn("alice@example.com", cmd_str)
-        self.assertNotIn("mysecrettokenvalue123", captured["input"])
-        self.assertNotIn("sk-testsecret1234567890abcdef", captured["input"])
-        self.assertNotIn("alice@example.com", captured["input"])
-        self.assertNotIn("C:\\\\Users\\\\Alice", captured["input"])
+        self.assertNotIn("排查", captured["input"])
+        injected_text = captured["injection"]["injectSteps"][1]["userMessage"]
+        self.assertNotIn("mysecrettokenvalue123", injected_text)
+        self.assertNotIn("sk-testsecret1234567890abcdef", injected_text)
+        self.assertNotIn("alice@example.com", injected_text)
+        self.assertIn("<HOME>", injected_text)
         self.assertTrue(captured["has_git"])
-        self.assertIn("PreToolUse", captured["hooks"]["oil-agy-title-deny-tools"])
-        self.assertEqual(captured["hooks"]["oil-agy-title-deny-tools"]["PreToolUse"][0]["matcher"], "")
+        configured = captured["hooks"]["oil-agy-title-model-guard"]
+        self.assertIn("PreInvocation", configured)
+        self.assertEqual(configured["PreToolUse"][0]["matcher"], "")
+        self.assertIn(str(ROOT / "scripts/model_guard.py"), configured["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("tools: [finish]", captured["agent"])
+        self.assertIn("mcp(*)", captured["settings"]["permissions"]["deny"])
+        self.assertEqual(captured["settings"]["toolPermission"], "strict")
+        self.assertEqual(captured["denied_before_context"]["decision"], "deny")
         self.assertEqual(captured["deny_out"]["decision"], "deny")
         self.assertEqual(captured["allow_finish_out"]["decision"], "allow")
         self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", captured["env"])
+
+    def test_generate_json_discards_unattested_result(self):
+        policy = self.root / "policy.md"
+        policy.write_text("测试", encoding="utf-8")
+        stdout = "\n".join(json.dumps(event) for event in (
+            {"event": "init", "init": {"agent": adapter.TEXT_AGENT, "permission_mode": "strict"}},
+            {"event": "result", "result": {"status": "SUCCESS", "conversation_id": ID2,
+                                         "structured_output": proposal(None)[0]}},
+        ))
+        with mock.patch.object(adapter.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
+            with self.assertRaisesRegex(adapter.BackendError, "无法核验后台模型"):
+                adapter.generate_json("agy", self.config, {"original_goal": "测试"}, policy, adapter.SCHEMA)
 
     def test_generate_json_rejects_tool_calls(self):
         policy_path = self.root / "policy.md"
@@ -444,6 +534,7 @@ class OilAgyTitleTests(unittest.TestCase):
             server.server_close()
 
     def test_hook_official_stop_payload_without_hook_event_name_and_minimal_queue(self):
+        transcript_path = self.root / "brain" / ID / ".system_generated" / "logs" / "transcript.jsonl"
         official_payload = {
             "executionNum": 1,
             "terminationReason": "model_stop",
@@ -451,7 +542,7 @@ class OilAgyTitleTests(unittest.TestCase):
             "fullyIdle": True,
             "conversationId": ID,
             "workspacePaths": ["d:/workspace/demo"],
-            "transcriptPath": "d:/tmp/transcript.jsonl",
+            "transcriptPath": str(transcript_path),
             "artifactDirectoryPath": "d:/tmp/artifacts",
             "modelName": "gemini-4-hydrogen-low",
             "lastUserInput": "这是用户的敏感输入原文 sk-secret",
@@ -460,20 +551,24 @@ class OilAgyTitleTests(unittest.TestCase):
         self.assertFalse(title.should_handle_stop_event({**official_payload, "terminationReason": "error"}))
         self.assertFalse(title.should_handle_stop_event({**official_payload, "error": "boom"}))
         self.assertFalse(title.should_handle_stop_event({**official_payload, "hookEventName": "PreToolUse"}))
+        self.assertFalse(title.should_handle_stop_event({**official_payload, "fullyIdle": False}))
+        self.assertFalse(title.should_handle_stop_event({**official_payload, "terminationReason": "max_steps_exceeded"}))
 
-        with mock.patch.object(title.subprocess, "Popen"):
+        with mock.patch.object(title.subprocess, "Popen"), mock.patch.object(title, "app_data_dir", return_value=self.root):
             title.spawn_hook_worker(self.root, official_payload)
         queued = list((self.root / "hook-queue").glob("*.json"))
         self.assertEqual(len(queued), 1)
         stored = json.loads(queued[0].read_text(encoding="utf-8"))
         self.assertEqual(
             stored,
-            {"conversationId": ID, "transcriptPath": "d:/tmp/transcript.jsonl", "cwd": "d:/workspace/demo"},
+            {"conversationId": ID, "transcriptPath": str(transcript_path), "cwd": "d:/workspace/demo"},
         )
         self.assertNotIn("lastUserInput", stored)
         queued[0].unlink()
 
-        with mock.patch.object(title.subprocess, "Popen", side_effect=OSError("spawn failed")):
+        with mock.patch.object(
+            title.subprocess, "Popen", side_effect=OSError("spawn failed")
+        ), mock.patch.object(title, "app_data_dir", return_value=self.root):
             with self.assertRaises(OSError):
                 title.spawn_hook_worker(self.root, official_payload)
         self.assertEqual(list((self.root / "hook-queue").glob("*.json")), [])
@@ -532,23 +627,14 @@ class OilAgyTitleTests(unittest.TestCase):
         self.assertEqual(res_prot["status"], "protected_or_archived")
         self.assertEqual(self.backend.archived_calls, [])
 
-    def test_pbtxt_parse_and_replace_preserves_other_fields(self):
-        raw = 'title:"Old \\"Title\\""  pinned:true  last_user_view_time:{seconds:1796051312  nanos:332000000}'
+    def test_pbtxt_parse_for_read_only_preview(self):
+        raw = 'title: "Old \\"Title\\""  pinned:true  last_user_view_time:{seconds:1796051312  nanos:332000000}'
         parsed = adapter.parse_pbtxt_annotation(raw)
         self.assertEqual(parsed["title"], 'Old "Title"')
         self.assertTrue(parsed["pinned"])
         self.assertFalse(parsed["archived"])
 
-        updated = adapter.replace_pbtxt_title(raw, "🧩 oil-agy-title｜双通道适配")
-        self.assertIn("last_user_view_time:{seconds:1796051312  nanos:332000000}", updated)
-        self.assertIn("pinned:true", updated)
-        self.assertEqual(adapter.parse_pbtxt_annotation(updated)["title"], "🧩 oil-agy-title｜双通道适配")
-
-        # 空文件也能正常写入
-        created = adapter.replace_pbtxt_title("", "💬 新话题｜首次命名")
-        self.assertEqual(adapter.parse_pbtxt_annotation(created)["title"], "💬 新话题｜首次命名")
-
-    def test_dual_channel_pbtxt_and_sqlite_fallback_without_ls_env(self):
+    def test_pbtxt_and_sqlite_are_read_only_without_rpc_or_after_rpc_failure(self):
         import sqlite3
 
         app_dir = self.root / "antigravity"
@@ -600,19 +686,28 @@ class OilAgyTitleTests(unittest.TestCase):
                 self.assertEqual(conv["cwd"], "D:/work/demo-app")
                 self.assertFalse(conv["is_subagent"])
 
+                generator = mock.Mock(return_value=proposal(None))
                 out = title.process_thread(
                     backend,
-                    lambda _: ({"action": "rename", "title": "🧩 双通道写回｜pbtxt 兜底适配", "reason": "明确目标"}, {}),
+                    generator,
                     ID,
                     self.root / "data",
                     self.config,
                     apply=True,
                 )
-                self.assertEqual(out["status"], "renamed")
-                self.assertEqual(out["write_backend"], "pbtxt_fallback")
-                raw_after = pbtxt_file.read_text(encoding="utf-8")
-                self.assertIn("last_user_view_time:{seconds:123  nanos:456}", raw_after)
-                self.assertEqual(adapter.parse_pbtxt_annotation(raw_after)["title"], "🧩 双通道写回｜pbtxt 兜底适配")
+                self.assertEqual(out["status"], "write_requires_live_service")
+                generator.assert_not_called()
+                self.assertEqual(title.process_thread(
+                    backend, generator, ID, self.root / "data", self.config
+                )["status"], "preview")
+
+            with adapter.AgyBackend(address="127.0.0.1:9999", csrf_token="test", data_root=app_dir) as backend:
+                with mock.patch.object(backend, "call", side_effect=adapter.BackendError("service error")):
+                    with self.assertRaises(adapter.BackendError):
+                        backend.read(ID)
+                    with self.assertRaises(adapter.BackendError):
+                        backend.rename(ID, proposal(None)[0]["title"])
+                self.assertEqual(adapter.parse_pbtxt_annotation(pbtxt_file.read_text(encoding="utf-8"))["title"], "Initial Title")
 
             # 禁用回退时应明确报错
             with self.assertRaises(adapter.BackendError):
@@ -632,11 +727,13 @@ class OilAgyTitleTests(unittest.TestCase):
             "conversationId": ID,
             "transcriptPath": "C:/Users/Administrator/.gemini/antigravity-cli/brain/x/transcript.jsonl",
             "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
         }
         desktop_event = {
             "conversationId": ID,
             "transcriptPath": "C:/Users/Administrator/.gemini/antigravity/brain/x/transcript.jsonl",
             "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
         }
         self.assertFalse(title.should_handle_stop_event(cli_event))
         self.assertTrue(title.should_handle_stop_event(desktop_event))
