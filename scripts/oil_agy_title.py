@@ -245,6 +245,17 @@ def item_text(item):
     return clean_text(item.get("text", ""))
 
 
+def _shrink_for_naming(text: str, limit: int) -> str:
+    """缩减超长代码块与多余空行后再送入命名上下文，减少敏感片段或大段输出暴露。"""
+    def _replace_fence(match):
+        block = match.group(0)
+        return "[code omitted]" if len(block) > 240 else block
+
+    shrunk = re.sub(r"```[\s\S]*?```", _replace_fence, text)
+    shrunk = re.sub(r"\n{3,}", "\n\n", shrunk).strip()
+    return shrunk[:limit]
+
+
 def snapshot(thread, config):
     turns = thread.get("turns", [])
     effective = []
@@ -268,13 +279,19 @@ def snapshot(thread, config):
     recent = [{
         "id": t["id"],
         "messages": [
-            {"role": m["role"], "text": m["text"][:min(per_message, 1200 if m["role"] == "user" else 500)]}
+            {
+                "role": m["role"],
+                "text": _shrink_for_naming(m["text"], min(per_message, 800 if m["role"] == "user" else 300)),
+            }
             for m in t["messages"]
         ],
     } for t in selected]
     original = ""
     if effective:
-        original = next(m["text"] for m in effective[0]["messages"] if m["role"] == "user")[:800]
+        original = _shrink_for_naming(
+            next(m["text"] for m in effective[0]["messages"] if m["role"] == "user"),
+            600,
+        )
     latest_id = turns[-1]["id"] if turns else None
     context = {
         "current_title": title,
@@ -543,23 +560,64 @@ def doctor(binary, root, config, thread_id=None):
     return output
 
 
+def minimal_hook_payload(event: dict) -> dict:
+    """队列文件仅保留后台定位所需的最小字段，避免落盘用户输入原文或错误栈。"""
+    payload = {"conversationId": valid_id(event["conversationId"])}
+    transcript_path = event.get("transcriptPath")
+    if isinstance(transcript_path, str) and transcript_path.strip():
+        payload["transcriptPath"] = transcript_path.strip()
+    cwd = event.get("cwd")
+    if not isinstance(cwd, str) or not cwd.strip():
+        workspace_paths = event.get("workspacePaths")
+        if isinstance(workspace_paths, list):
+            cwd = next((p for p in workspace_paths if isinstance(p, str) and p.strip()), "")
+        else:
+            cwd = ""
+    if isinstance(cwd, str) and cwd.strip():
+        payload["cwd"] = cwd.strip()
+    return payload
+
+
+def should_handle_stop_event(event) -> bool:
+    """兼容官方 Stop Hook 载荷（不强制 hookEventName），过滤非 Stop、续跑或异常终止事件。"""
+    if not isinstance(event, dict):
+        return False
+    if event.get("hookEventName") not in (None, "", "Stop"):
+        return False
+    if event.get("continuationActive"):
+        return False
+    reason = str(event.get("terminationReason") or "").strip().lower()
+    if reason in ("user_canceled", "canceled", "error"):
+        return False
+    if isinstance(event.get("error"), str) and event["error"].strip():
+        return False
+    if not event.get("conversationId"):
+        return False
+    valid_id(event["conversationId"])
+    return True
+
+
 def spawn_hook_worker(root, event: dict):
     """将 Stop Hook 任务剥离为独立后台进程，避免阻塞 Antigravity 同步 Hook。"""
     queue_dir = root / "hook-queue"
     queue_dir.mkdir(parents=True, exist_ok=True)
     payload_file = queue_dir / f"{uuid.uuid4().hex}.json"
-    atomic_json(payload_file, event)
+    atomic_json(payload_file, minimal_hook_payload(event))
     env = os.environ.copy()
     env["OIL_AGY_TITLE_DATA"] = str(root)
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "hook-worker", str(payload_file)]
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        **detached_process_options(),
-    )
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            **detached_process_options(),
+        )
+    except Exception:
+        payload_file.unlink(missing_ok=True)
+        raise
 
 
 def run_hook_worker(payload_file: Path, root: Path, config: dict):
@@ -638,13 +696,8 @@ def main():
             if not raw.strip():
                 return 0
             event = json.loads(raw)
-            if event.get("hookEventName") != "Stop" or event.get("continuationActive"):
+            if not should_handle_stop_event(event):
                 return 0
-            if event.get("terminationReason") in ("USER_CANCELED", "ERROR"):
-                return 0
-            if not event.get("conversationId"):
-                return 0
-            valid_id(event["conversationId"])
             spawn_hook_worker(root, event)
             return 0
         if args.command == "hook-worker":
