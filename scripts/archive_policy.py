@@ -283,8 +283,12 @@ def scan(
                             raise ValueError("归档评估输出无效")
                         fresh = backend.read(tid)
                         fresh_info = activity(fresh)
+                        fresh_cfg = policy(root)
+                        latest_record = read_json(record_path(root, tid))
                         if (
-                            protected(fresh, tid, cfg, root, current_id=current_id)
+                            latest_record.get("protected")
+                            or latest_record.get("archived_at")
+                            or protected(fresh, tid, fresh_cfg, root, current_id=current_id)
                             or not fresh_info
                             or fresh_info[1] != fingerprint
                             or backend.is_archived(tid)
@@ -349,19 +353,22 @@ def check(backend, root, tid, current_id=None):
 
 def apply_archive(backend, root, tid, current_id=None):
     tid = valid_id(tid)
-    verdict = check(backend, root, tid, current_id=current_id)
-    if verdict["status"] != "ready_to_archive":
-        return verdict
     with thread_lock(root / "archive", "scan") as acquired:
         if not acquired:
             raise ValueError("归档扫描正在运行，稍后再归档")
-        backend.set_archived(tid, True)
-        if not backend.is_archived(tid):
-            raise ValueError("归档写入后核验未生效")
-        path = record_path(root, tid)
-        state = read_json(path)
-        state.setdefault("archived_at", time.time())
-        atomic_json(path, state)
+        with thread_lock(root, tid) as thread_acquired:
+            if not thread_acquired:
+                raise ValueError("该话题正在命名或加锁，稍后再归档")
+            verdict = check(backend, root, tid, current_id=current_id)
+            if verdict["status"] != "ready_to_archive":
+                return verdict
+            backend.set_archived(tid, True)
+            if not backend.is_archived(tid):
+                raise ValueError("归档写入后核验未生效")
+            path = record_path(root, tid)
+            state = read_json(path)
+            state.setdefault("archived_at", time.time())
+            atomic_json(path, state)
     return {"status": "archived", "id": tid, "title": verdict.get("title", "")}
 
 

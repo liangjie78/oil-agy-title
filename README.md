@@ -1,6 +1,6 @@
 # oil-agy-title
 
-> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造移植的**二次开发插件**，专为 **Google Antigravity（反重力）** 生态专属打造。核心命名规范、Prompt 策略、防抖保护与归档设计均源自上游原仓库，本仓库在此基础上完成了 Antigravity 原生插件、异步后台 `Stop` Hook、`ConversationService` 接口及 `agy -p` 独立模型引擎的完整适配。
+> **来源与致谢**：本项目是基于 [oil-oil/oil-codex-title](https://github.com/oil-oil/oil-codex-title)（原作者 [@oil-oil](https://github.com/oil-oil)，MIT License）改造移植的**二次开发插件**，专为 **Google Antigravity（反重力）** 生态专属打造。核心命名规范、Prompt 策略、防抖保护与归档设计均源自上游原仓库，本仓库在此基础上完成了 Antigravity 原生插件、异步后台 `Stop` Hook、`ConversationService` 接口及 `agy` 隔离无头独立模型引擎的完整适配。
 
 让 Antigravity 的话题标题跟上你正在做的事情。每轮对话结束后，自动在后台参考最近 3～5 轮内容更新标题，话题再多，也更容易找到。
 
@@ -21,7 +21,7 @@
 - **对象在前**：把“登录表单”“邮箱验证码”等辨识词放到前面，默认省略外层已有的项目名。
 - **类别固定**：🎬 内容制作、🧩 工具开发、🔎 对比调研、🎨 页面设计、📝 方法整理、📅 日程安排、⚙️ 环境配置、💬 一般讨论。同一个视频进入修改阶段，也不会因此换成开发图标。
 - **名称稳定**：准确的对象名称尽量不变；旧标题整理一次，之后只在工作目标实质变化时更新；“继续”“推送”不会取代主线。
-- **不打断对话**：`Stop` Hook 入口立即派生独立后台进程后秒退 `{}`，由独立的 `gemini-4-hydrogen-low` 模型通过 `agy -p` 后台命名，不卡住对话结束，也不往原对话里添加消息。
+- **不打断对话**：`Stop` Hook 入口立即派生独立后台进程后秒退 `{}`，由独立的 `gemini-4-hydrogen-low` 模型在隔离无工具工作区中通过 `agy --input-format stream-json` 后台命名，不卡住对话结束，也不往原对话里添加消息。
 - **零额外 API Key**：直接复用当前已登录的 Antigravity 账号额度，无需额外申请或配置第三方密钥。
 - **跟随你的语言**：根据最近几轮用户消息的主要语言命名，保留产品名与技术标识符；偶尔一句外语不会让标题来回切换。例如：`🧩 Email verification｜Fix expiry`。
 - **减少重复消耗**：稳定标题后的纯确认轮次可免模型保留，支持通过 `usage` 查看命名与归档评估的实际 Token 用量。
@@ -73,7 +73,7 @@ cp -R ./oil-agy-title ~/.gemini/config/plugins/oil-agy-title
 | 异步触发 | Codex 原生 `async: true` Stop Hook | 入口脚本 detached 派生后台 `hook-worker` 并立即返回 `{}` |
 | 读取对话 | `codex app-server` JSON-RPC `thread/read` | 直接解析 Antigravity `transcript.jsonl` |
 | 改名与归档 | App Server `thread/name/set` + 宿主工具 | 本地 `ConversationService` HTTP+JSON（`GetConversation` / `UpdateConversation` / `ListConversations`） |
-| 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | `agy -p --json-schema --output-format json`（默认 `gemini-4-hydrogen-low`），带 `OIL_AGY_TITLE_WORKER=1` 防递归 |
+| 独立模型 | `codex exec --ephemeral --output-schema`（GPT-6 Luna Fast） | `agy --input-format stream-json --output-format stream-json --json-schema`（默认 `gemini-4-hydrogen-low`），stdin 传入脱敏摘要、隔离工作区禁用工具、最小环境变量及 `OIL_AGY_TITLE_WORKER=1` 防递归 |
 
 目前为**预览版**，Windows 环境已完成单元测试（7/7）、`doctor` 环境检查及真实话题 `--apply` 改名读回验收；macOS / Linux 已保留 POSIX 进程锁与后台派生适配，欢迎实测反馈。
 

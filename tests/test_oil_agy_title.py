@@ -1,13 +1,16 @@
 """oil-agy-title 单元测试：覆盖 transcript 解析、命名保护、Hook 防重入、归档策略与用量映射。"""
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -243,6 +246,281 @@ class OilAgyTitleTests(unittest.TestCase):
         res = arch.apply_archive(self.backend, self.root, ID)
         self.assertEqual(res["status"], "archived")
         self.assertTrue(self.backend.is_archived(ID))
+
+    def test_worker_env_allowlist_strips_tokens_and_secrets(self):
+        fake_env = {
+            "PATH": "C:\\Windows\\System32",
+            "SYSTEMROOT": "C:\\Windows",
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:4242",
+            "ANTIGRAVITY_CSRF_TOKEN": "secret-csrf-token",
+            "ANTIGRAVITY_CONVERSATION_ID": ID,
+            "ANTIGRAVITY_PROJECT_ID": "proj-1",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "GITHUB_TOKEN": "ghp_1234567890abcdefghij123456",
+        }
+        with mock.patch.dict(os.environ, fake_env, clear=True):
+            env = adapter.worker_env()
+        self.assertEqual(env.get("OIL_AGY_TITLE_WORKER"), "1")
+        self.assertEqual(env.get("PATH"), "C:\\Windows\\System32")
+        for forbidden in (
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_PROJECT_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+        ):
+            self.assertNotIn(forbidden, env)
+
+    def test_generate_json_stdin_stream_isolated_hooks_no_cli_prompt(self):
+        policy_path = self.root / "policy.md"
+        policy_path.write_text("只返回 JSON。", encoding="utf-8")
+        secret_ctx = {
+            "current_title": "待整理",
+            "original_goal": (
+                "排查 sk-testsecret1234567890abcdef 和 Bearer mysecrettokenvalue123 "
+                "用户 alice@example.com 路径 C:\\Users\\Alice\\secret\\app.py"
+            ),
+            "recent_turns": [],
+        }
+        captured = {}
+        real_run = subprocess.run
+
+        def fake_run(args, **kwargs):
+            captured["args"] = list(args)
+            captured["input"] = kwargs.get("input", "")
+            captured["env"] = dict(kwargs.get("env") or {})
+            cwd = Path(kwargs["cwd"])
+            captured["has_git"] = (cwd / ".git").is_dir()
+            hooks_file = cwd / ".agents" / "hooks.json"
+            deny_file = cwd / ".agents" / "deny_tool.py"
+            captured["hooks"] = json.loads(hooks_file.read_text(encoding="utf-8"))
+            deny_proc = real_run(
+                [sys.executable, "-X", "utf8", str(deny_file)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            captured["deny_out"] = json.loads(deny_proc.stdout)
+            stdout = "\n".join([
+                json.dumps({"event": "init", "conversation_id": ID2}),
+                json.dumps({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": ID2,
+                        "status": "SUCCESS",
+                        "structured_output": {"action": "rename", "title": "🧩 密钥校验｜脱敏排查", "reason": "明确排查目标"},
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    },
+                }),
+            ]) + "\n"
+            return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+        deleted = []
+        with mock.patch.dict(
+            os.environ,
+            {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999", "ANTIGRAVITY_CSRF_TOKEN": "tok-xyz"},
+            clear=False,
+        ), mock.patch.object(adapter.subprocess, "run", side_effect=fake_run), mock.patch.object(
+            adapter.AgyBackend, "delete_conversation", side_effect=lambda cid: deleted.append(cid) or True
+        ):
+            result, usage = adapter.generate_json(
+                "agy", self.config, secret_ctx, policy_path, adapter.SCHEMA
+            )
+
+        self.assertEqual(deleted, [ID2])
+
+        self.assertEqual(result["title"], "🧩 密钥校验｜脱敏排查")
+        self.assertEqual(usage["input_tokens"], 50)
+        self.assertNotIn("-p", captured["args"])
+        self.assertNotIn("--print", captured["args"])
+        self.assertIn("--input-format", captured["args"])
+        self.assertIn("stream-json", captured["args"])
+        self.assertIn("--output-format", captured["args"])
+        cmd_str = " ".join(captured["args"])
+        self.assertNotIn("sk-testsecret1234567890abcdef", cmd_str)
+        self.assertNotIn("alice@example.com", cmd_str)
+        self.assertNotIn("mysecrettokenvalue123", captured["input"])
+        self.assertNotIn("sk-testsecret1234567890abcdef", captured["input"])
+        self.assertNotIn("alice@example.com", captured["input"])
+        self.assertNotIn("C:\\\\Users\\\\Alice", captured["input"])
+        self.assertTrue(captured["has_git"])
+        self.assertIn("PreToolUse", captured["hooks"]["oil-agy-title-deny-tools"])
+        self.assertEqual(captured["hooks"]["oil-agy-title-deny-tools"]["PreToolUse"][0]["matcher"], "")
+        self.assertEqual(captured["deny_out"]["decision"], "deny")
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", captured["env"])
+
+    def test_generate_json_rejects_tool_calls(self):
+        policy_path = self.root / "policy.md"
+        policy_path.write_text("只返回 JSON。", encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            stdout = "\n".join([
+                json.dumps({
+                    "event": "step_update",
+                    "step_update": {"step_type": "tool", "tool_name": "run_command"},
+                }),
+                json.dumps({
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "structured_output": {"action": "keep", "title": "", "reason": "尝试调用工具"},
+                        "usage": {"input_tokens": 30, "output_tokens": 5},
+                    },
+                }),
+            ]) + "\n"
+            return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+        with ledger.usage_scope(self.root, "naming", ID):
+            with mock.patch.object(adapter.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(adapter.BackendError):
+                    adapter.generate_json(
+                        "agy", self.config, {"original_goal": "测试"}, policy_path, adapter.SCHEMA
+                    )
+        records = list((self.root / "usage").glob("*/*.json"))
+        self.assertEqual(len(records), 1)
+        row = json.loads(records[0].read_text(encoding="utf-8"))
+        self.assertEqual(row["status"], "rejected_tool")
+
+    def test_conversation_service_loopback_validation_no_proxy_no_redirect(self):
+        self.assertEqual(adapter.validate_loopback_address("127.0.0.1:8080"), "127.0.0.1:8080")
+        self.assertEqual(adapter.validate_loopback_address("localhost:8080"), "localhost:8080")
+        self.assertEqual(adapter.validate_loopback_address("[::1]:8080"), "[::1]:8080")
+        for bad in (
+            "",
+            "example.com:8080",
+            "192.168.1.5:8080",
+            "127.0.0.1@evil.com:8080",
+            "127.0.0.1:8080/path",
+            "127.0.0.1",
+        ):
+            with self.assertRaises(adapter.BackendError):
+                adapter.validate_loopback_address(bad)
+
+        mode = {"redirect": False}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if mode["redirect"]:
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.com/steal")
+                    self.end_headers()
+                    return
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+                with adapter.AgyBackend(address=f"127.0.0.1:{port}", csrf_token="tok-local") as backend:
+                    self.assertEqual(backend.call("GetConversation", {"conversationId": ID}), {"ok": True})
+                    mode["redirect"] = True
+                    with self.assertRaises(adapter.BackendError):
+                        backend.call("GetConversation", {"conversationId": ID})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_hook_official_stop_payload_without_hook_event_name_and_minimal_queue(self):
+        official_payload = {
+            "executionNum": 1,
+            "terminationReason": "model_stop",
+            "error": "",
+            "fullyIdle": True,
+            "conversationId": ID,
+            "workspacePaths": ["d:/workspace/demo"],
+            "transcriptPath": "d:/tmp/transcript.jsonl",
+            "artifactDirectoryPath": "d:/tmp/artifacts",
+            "modelName": "gemini-4-hydrogen-low",
+            "lastUserInput": "这是用户的敏感输入原文 sk-secret",
+        }
+        self.assertTrue(title.should_handle_stop_event(official_payload))
+        self.assertFalse(title.should_handle_stop_event({**official_payload, "terminationReason": "error"}))
+        self.assertFalse(title.should_handle_stop_event({**official_payload, "error": "boom"}))
+        self.assertFalse(title.should_handle_stop_event({**official_payload, "hookEventName": "PreToolUse"}))
+
+        with mock.patch.object(title.subprocess, "Popen"):
+            title.spawn_hook_worker(self.root, official_payload)
+        queued = list((self.root / "hook-queue").glob("*.json"))
+        self.assertEqual(len(queued), 1)
+        stored = json.loads(queued[0].read_text(encoding="utf-8"))
+        self.assertEqual(
+            stored,
+            {"conversationId": ID, "transcriptPath": "d:/tmp/transcript.jsonl", "cwd": "d:/workspace/demo"},
+        )
+        self.assertNotIn("lastUserInput", stored)
+        queued[0].unlink()
+
+        with mock.patch.object(title.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            with self.assertRaises(OSError):
+                title.spawn_hook_worker(self.root, official_payload)
+        self.assertEqual(list((self.root / "hook-queue").glob("*.json")), [])
+
+        script = str(ROOT / "scripts/oil_agy_title.py")
+        env = os.environ.copy()
+        env["OIL_AGY_TITLE_DATA"] = str(self.root)
+        env["OIL_AGY_TITLE_WORKER"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", script, "hook"],
+            input=json.dumps(official_payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "{}")
+
+    def test_apply_archive_rechecks_after_acquiring_lock(self):
+        title.atomic_json(self.root / "archive/config.json", {**arch.POLICY, "enabled": True})
+        title.atomic_json(
+            arch.record_path(self.root, ID),
+            {
+                "fingerprint": arch.activity(self.backend.read(ID))[1],
+                "context_version": arch.CONTEXT_VERSION,
+                "classification": "completed",
+                "reason": "已完成",
+            },
+        )
+        with title.thread_lock(self.root / "archive", "scan") as held:
+            self.assertTrue(held)
+            with self.assertRaises(ValueError):
+                arch.apply_archive(self.backend, self.root, ID)
+        self.assertEqual(self.backend.archived_calls, [])
+
+        orig_read = self.backend.read
+        lock_status_during_check = []
+
+        def checked_read(tid):
+            with title.thread_lock(self.root / "archive", "scan") as inner:
+                lock_status_during_check.append(inner)
+            return orig_read(tid)
+
+        self.backend.read = checked_read
+        res = arch.apply_archive(self.backend, self.root, ID)
+        self.assertEqual(res["status"], "archived")
+        self.assertTrue(lock_status_during_check)
+        self.assertFalse(any(lock_status_during_check))
+
+        # 保护标记先于锁内 check 生效时，不会执行 set_archived
+        self.backend.threads[ID]["archived"] = False
+        self.backend.archived_calls.clear()
+        title.atomic_json(arch.record_path(self.root, ID), {"protected": True})
+        res_prot = arch.apply_archive(self.backend, self.root, ID)
+        self.assertEqual(res_prot["status"], "protected_or_archived")
+        self.assertEqual(self.backend.archived_calls, [])
 
 
 if __name__ == "__main__":
