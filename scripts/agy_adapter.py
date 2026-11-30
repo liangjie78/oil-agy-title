@@ -444,13 +444,20 @@ def _extract_structured_result(payload: dict) -> dict:
         return structured
     resp = (payload.get("response") or "").strip()
     if resp:
-        # 兜底解析 ```json ... ``` 或首段 JSON 对象
+        # 兜底解析 ```json ... ``` 或首个完整 JSON 对象（兼容多个连续 JSON 拼接）
         fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", resp)
         if fence:
             return json.loads(fence.group(1))
-        brace = re.search(r"\{[\s\S]*\}", resp)
-        if brace:
-            return json.loads(brace.group(0))
+        decoder = json.JSONDecoder()
+        pos = resp.find("{")
+        while pos != -1:
+            try:
+                obj, _ = decoder.raw_decode(resp, pos)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                pass
+            pos = resp.find("{", pos + 1)
     raise BackendError("独立模型未返回有效的结构化 JSON")
 
 
@@ -491,14 +498,22 @@ def sanitize_context(value):
 
 
 def _setup_isolated_workspace(temp: Path) -> None:
-    """在临时目录建立独立 Git 边界与全工具拒绝 PreToolUse Hook，防止加载外部配置或执行工具。"""
+    """在临时目录建立独立 Git 边界与 PreToolUse Hook，仅放行 --json-schema 内部 finish 工具，拒绝其余所有工具。"""
     (temp / ".git").mkdir(exist_ok=True)
     agents_dir = temp / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     deny_script = agents_dir / "deny_tool.py"
     deny_script.write_text(
-        "import json\n"
-        'print(json.dumps({"decision": "deny", "reason": "Tools are disabled for oil-agy-title background worker"}))\n',
+        "import json, sys\n"
+        "try:\n"
+        "    data = json.loads(sys.stdin.read() or '{}')\n"
+        "except Exception:\n"
+        "    data = {}\n"
+        "name = (data.get('toolCall') or {}).get('name') or ''\n"
+        "if name == 'finish':\n"
+        '    print(json.dumps({"decision": "allow"}))\n'
+        "else:\n"
+        '    print(json.dumps({"decision": "deny", "reason": "Tools are disabled for oil-agy-title background worker"}))\n',
         encoding="utf-8",
     )
     hooks_cfg = {
@@ -509,7 +524,7 @@ def _setup_isolated_workspace(temp: Path) -> None:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f'"{sys.executable}" -X utf8 ./.agents/deny_tool.py',
+                            "command": "python -X utf8 ./.agents/deny_tool.py",
                             "timeout": 5,
                         }
                     ],
@@ -540,14 +555,17 @@ def _parse_stream_json_output(raw_stdout: str) -> tuple[dict | None, bool]:
         event = row.get("event")
         if event == "step_update":
             step = row.get("step_update")
-            if isinstance(step, dict) and (
-                step.get("step_type") == "tool"
-                or step.get("tool_name")
-                or step.get("tool_info")
-                or step.get("subagent_info")
-            ):
-                forbidden_tool = True
-        elif event == "tool" or row.get("tool_name"):
+            if isinstance(step, dict):
+                t_name = step.get("tool_name") or (step.get("tool_info") or {}).get("name") or ""
+                is_tool_step = (
+                    step.get("step_type") == "tool"
+                    or bool(step.get("tool_name"))
+                    or bool(step.get("tool_info"))
+                    or bool(step.get("subagent_info"))
+                )
+                if is_tool_step and (t_name != "finish" or bool(step.get("subagent_info"))):
+                    forbidden_tool = True
+        elif (event == "tool" or row.get("tool_name")) and row.get("tool_name") != "finish":
             forbidden_tool = True
         if event == "result" and isinstance(row.get("result"), dict):
             result_payload = row["result"]
@@ -571,7 +589,7 @@ def generate_json(binary, config, context, policy, output_schema, *, before_mode
         ensure_ascii=False,
     ) + "\n"
 
-    with tempfile.TemporaryDirectory(prefix="oil-agy-title-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="oil-agy-title-", ignore_cleanup_errors=True) as tmp:
         temp = Path(tmp)
         _setup_isolated_workspace(temp)
         schema_path = temp / "schema.json"
